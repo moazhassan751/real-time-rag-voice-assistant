@@ -1,1 +1,1 @@
-# src package — Dynamic RAG Knowledge Assistant backend modules.
+# src package — Real-Time RAG Voice Assistant backend modules.

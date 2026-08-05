@@ -1,32 +1,30 @@
 """
-Answer Generation — direct Groq/OpenAI API calls, no LangChain chains.
+Answer Generation — LangChain LCEL Chain.
 
-This module constructs a hand-written prompt from the retrieved context
-and the user's question, then sends it to the configured LLM provider
-for completion. No LangChain Chain, PromptTemplate, or LCEL is used.
+Replaces direct Groq/OpenAI SDK calls with LangChain's ``ChatGroq`` /
+``ChatOpenAI`` chat models composed into an LCEL retrieval chain using
+``create_stuff_documents_chain`` and ``create_retrieval_chain``.
 
-Prompt design rationale
------------------------
-The system prompt explicitly instructs the LLM to:
-1. Answer ONLY from provided context — prevents hallucination.
-2. Cite source document names — gives the user traceability.
-3. Say "I cannot find the answer" when context is insufficient — honest
-   uncertainty is better than a confident wrong answer.
-
-We avoid complex prompt engineering (few-shot examples, chain-of-thought)
-in the base prompt because the goal is grounded retrieval, not reasoning.
-If the context contains the answer, a well-instructed model will find it;
-if it doesn't, we want the model to say so rather than guess.
+The grounding/hallucination-guardrail system prompt is preserved in a
+``ChatPromptTemplate``.
 
 Public API
 ----------
-get_generator(settings) -> Generator (Protocol-compatible object)
-generate_answer(query, context_chunks, generator) -> dict
+get_llm(settings) -> BaseChatModel
+    Returns the correct LangChain chat model based on config.
+
+get_rag_chain(llm, retriever) -> Runnable
+    Builds the LCEL RAG chain (retriever + stuff-documents + prompt).
 """
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from langchain_core.language_models import BaseChatModel
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables import Runnable
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain.chains.retrieval import create_retrieval_chain
+from langchain_core.retrievers import BaseRetriever
 
 from config import Settings
 from src.logger import setup_logger
@@ -34,206 +32,32 @@ from src.logger import setup_logger
 logger = setup_logger(__name__)
 
 
-# ── Prompt Template ──────────────────────────────────────────────────────────
-# Hand-written, no LangChain PromptTemplate.
+# ── System Prompt ────────────────────────────────────────────────────────────
+# Preserves the same grounding instructions from the original generator.
 
-_SYSTEM_PROMPT = (
-    "You are a knowledgeable assistant. Answer the user's question using ONLY "
+SYSTEM_PROMPT = (
+    "You are a knowledgeable voice assistant. Answer the user's question using ONLY "
     "the provided context. Follow these rules strictly:\n"
     "\n"
     "1. Base your answer entirely on the context below. Do NOT use prior "
     "knowledge or make assumptions beyond what the context states.\n"
-    "2. If the context does not contain enough information to answer the "
-    'question, respond with: "I cannot find the answer in the provided '
-    'documents."\n'
-    "3. When possible, cite the source document name in your answer "
+    "2. If the user is just saying hello, greeting you, or making a conversational pleasantry, "
+    "respond politely and ask how you can help them with their documents.\n"
+    "3. If the context does not contain enough information to answer a specific "
+    'question, respond with: "I cannot find the answer in the provided documents."\n'
+    "4. Keep your answers EXTREMELY concise and conversational, as they will be spoken aloud "
+    "by a voice assistant. Limit your response to 1-3 short sentences maximum.\n"
+    "5. When possible, cite the source document name naturally in your answer "
     '(e.g. "According to report.pdf...").\n'
-    "4. Be concise but thorough. Include relevant details from the context.\n"
+    "\n"
+    "Context: {context}"
 )
 
 
-def _build_context_block(context_chunks: list[dict]) -> str:
-    """Format retrieved chunks into a numbered context block for the prompt.
+# ── LLM Factory ─────────────────────────────────────────────────────────────
 
-    Each chunk is labelled with its source filename and (if available)
-    page number. Numbering helps the LLM reference specific chunks and
-    gives the user a way to trace claims back to their origin.
-    """
-    parts: list[str] = []
-    for i, chunk in enumerate(context_chunks, start=1):
-        source = chunk.get("source", "unknown")
-        page = chunk.get("page_number")
-        header = f"[{i}] Source: {source}"
-        if page is not None:
-            header += f" (Page {page})"
-
-        parts.append(f"{header}\n{chunk.get('text', '')}")
-
-    return "\n\n---\n\n".join(parts)
-
-
-def _build_user_message(query: str, context_chunks: list[dict]) -> str:
-    """Assemble the full user message with context and question."""
-    context_block = _build_context_block(context_chunks)
-    return (
-        f"Context:\n{context_block}\n\n"
-        f"Question: {query}\n\n"
-        f"Answer:"
-    )
-
-
-# ── Generator Protocol ───────────────────────────────────────────────────────
-
-@runtime_checkable
-class Generator(Protocol):
-    """Contract for LLM generation providers."""
-
-    def generate(self, query: str, context_chunks: list[dict]) -> dict[str, Any]:
-        """Generate an answer from query + context.
-
-        Returns
-        -------
-        dict with keys: "answer" (str), "model" (str), "usage" (dict)
-        """
-        ...
-
-
-# ── Groq Provider ────────────────────────────────────────────────────────────
-
-class GroqGenerator:
-    """Generate answers via the Groq API (LLaMA models).
-
-    Uses the ``groq`` SDK directly — the API is OpenAI-compatible but
-    runs on Groq's LPU hardware for extremely low-latency inference.
-    """
-
-    def __init__(self, api_key: str, model: str = "llama-3.3-70b-versatile") -> None:
-        from groq import Groq
-        self._client = Groq(api_key=api_key)
-        self._model = model
-
-    def generate(self, query: str, context_chunks: list[dict]) -> dict[str, Any]:
-        """Send the prompt to Groq and return the structured response.
-
-        Parameters
-        ----------
-        query : str
-            The user's question.
-        context_chunks : list[dict]
-            Retrieved and re-ranked context chunks.
-
-        Returns
-        -------
-        dict
-            ``{"answer": str, "model": str, "usage": dict}``
-
-        Raises
-        ------
-        groq.APIError
-            If the Groq API call fails.
-        """
-        user_message = _build_user_message(query, context_chunks)
-
-        logger.info(f"Generating answer with Groq model '{self._model}'")
-        try:
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": user_message},
-                ],
-                temperature=0.1,  # Low temperature for factual, grounded answers
-                max_tokens=1024,
-            )
-            logger.debug("Groq generation complete.")
-        except Exception as exc:
-            logger.error(f"Groq API call failed: {exc}", exc_info=True)
-            raise
-
-        choice = response.choices[0]
-        usage = response.usage
-
-        return {
-            "answer": choice.message.content.strip(),
-            "model": self._model,
-            "usage": {
-                "prompt_tokens": usage.prompt_tokens if usage else 0,
-                "completion_tokens": usage.completion_tokens if usage else 0,
-                "total_tokens": usage.total_tokens if usage else 0,
-            },
-        }
-
-
-# ── OpenAI Provider ──────────────────────────────────────────────────────────
-
-class OpenAIGenerator:
-    """Generate answers via the OpenAI Chat Completions API.
-
-    Used as the swappable alternative to Groq. Same prompt, same
-    response structure — only the underlying model differs.
-    """
-
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini") -> None:
-        from openai import OpenAI
-        self._client = OpenAI(api_key=api_key)
-        self._model = model
-
-    def generate(self, query: str, context_chunks: list[dict]) -> dict[str, Any]:
-        """Send the prompt to OpenAI and return the structured response.
-
-        Parameters
-        ----------
-        query : str
-            The user's question.
-        context_chunks : list[dict]
-            Retrieved and re-ranked context chunks.
-
-        Returns
-        -------
-        dict
-            ``{"answer": str, "model": str, "usage": dict}``
-
-        Raises
-        ------
-        openai.APIError
-            If the OpenAI API call fails.
-        """
-        user_message = _build_user_message(query, context_chunks)
-
-        logger.info(f"Generating answer with OpenAI model '{self._model}'")
-        try:
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": user_message},
-                ],
-                temperature=0.1,
-                max_tokens=1024,
-            )
-            logger.debug("OpenAI generation complete.")
-        except Exception as exc:
-            logger.error(f"OpenAI API call failed: {exc}", exc_info=True)
-            raise
-
-        choice = response.choices[0]
-        usage = response.usage
-
-        return {
-            "answer": choice.message.content.strip(),
-            "model": self._model,
-            "usage": {
-                "prompt_tokens": usage.prompt_tokens if usage else 0,
-                "completion_tokens": usage.completion_tokens if usage else 0,
-                "total_tokens": usage.total_tokens if usage else 0,
-            },
-        }
-
-
-# ── Factory ──────────────────────────────────────────────────────────────────
-
-def get_generator(settings: Settings) -> Generator:
-    """Instantiate the correct LLM generator based on config.
+def get_llm(settings: Settings) -> BaseChatModel:
+    """Instantiate the correct LangChain chat model based on config.
 
     Parameters
     ----------
@@ -242,8 +66,8 @@ def get_generator(settings: Settings) -> Generator:
 
     Returns
     -------
-    Generator
-        A ready-to-use generator matching the configured LLM provider.
+    BaseChatModel
+        A LangChain chat model (``ChatGroq`` or ``ChatOpenAI``).
 
     Raises
     ------
@@ -253,21 +77,74 @@ def get_generator(settings: Settings) -> Generator:
     provider = settings.llm_provider
 
     if provider == "groq":
-        return GroqGenerator(
-            api_key=settings.groq_api_key,
+        from langchain_groq import ChatGroq
+
+        logger.info("Initialising ChatGroq with model: %s", settings.groq_model)
+        return ChatGroq(
             model=settings.groq_model,
+            api_key=settings.groq_api_key,
+            temperature=0.1,
+            max_tokens=1024,
         )
 
     if provider == "openai":
+        from langchain_openai import ChatOpenAI
+
         if not settings.openai_api_key:
             raise ValueError(
                 "OPENAI_API_KEY is required when LLM_PROVIDER='openai'."
             )
-        return OpenAIGenerator(
-            api_key=settings.openai_api_key,
+        logger.info("Initialising ChatOpenAI with model: %s", settings.openai_model)
+        return ChatOpenAI(
             model=settings.openai_model,
+            api_key=settings.openai_api_key,
+            temperature=0.1,
+            max_tokens=1024,
         )
 
     raise ValueError(
         f"Unknown LLM provider '{provider}'. Supported: 'groq', 'openai'."
     )
+
+
+# ── LCEL RAG Chain ───────────────────────────────────────────────────────────
+
+def get_rag_chain(llm: BaseChatModel, retriever: BaseRetriever) -> Runnable:
+    """Build the LCEL RAG chain: retriever → stuff documents → generate.
+
+    Uses ``create_stuff_documents_chain`` to combine retrieved docs into
+    the prompt context, and ``create_retrieval_chain`` to wire in the
+    retriever. The chain accepts ``{"input": "user question"}`` and
+    returns ``{"input": ..., "context": [...], "answer": "..."}``.
+
+    Parameters
+    ----------
+    llm : BaseChatModel
+        The LangChain chat model to use for generation.
+    retriever : BaseRetriever
+        The retriever (typically a ``ContextualCompressionRetriever``).
+
+    Returns
+    -------
+    Runnable
+        An LCEL chain that accepts ``{"input": str}`` and returns
+        ``{"answer": str, "context": list[Document]}``.
+    """
+    # Build the prompt template with context placeholder.
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        MessagesPlaceholder(variable_name="chat_history", optional=True),
+        ("human", "Context:\n{context}\n\nQuestion: {input}\n\nAnswer:"),
+    ])
+
+    # create_stuff_documents_chain: takes the list of retrieved documents,
+    # stuffs them into the {context} variable of the prompt.
+    combine_docs_chain = create_stuff_documents_chain(llm, prompt)
+
+    # create_retrieval_chain: wires the retriever to the combine chain.
+    # Input: {"input": "user question"}
+    # Output: {"input": ..., "context": [...], "answer": "..."}
+    rag_chain = create_retrieval_chain(retriever, combine_docs_chain)
+
+    logger.info("Built LCEL RAG chain: retriever → stuff_documents → LLM")
+    return rag_chain

@@ -1,7 +1,7 @@
 """
-Dynamic RAG Knowledge Assistant — Streamlit Application.
+Real-Time RAG Voice Assistant — Streamlit Application.
 
-This is the main entry point. Run with:
+This is the main entry point for the Streamlit UI. Run with:
     streamlit run app.py
 
 Three-tab interface:
@@ -9,23 +9,24 @@ Three-tab interface:
     Documents    — Upload, view, and delete documents from the knowledge base
     Evaluation   — Dashboard showing retrieval quality, latency, and faithfulness
 
-All backend logic is delegated to the modules in ``src/``. This file handles
-only UI layout, Streamlit session state management, and orchestrating the
-pipeline calls.
+All backend logic is delegated to the LangChain-based modules in ``src/``.
+This file handles only UI layout, Streamlit session state management, and
+orchestrating the pipeline calls.
 """
 
 from __future__ import annotations
 
 import json
-import logging
+import uuid
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from config import load_settings, Settings
 from src.chunking import chunk_document
 from src.document_loader import DocumentLoadError, load_document
-from src.embeddings import get_embedder, EmbeddingProvider
+from src.embeddings import get_embeddings
 from src.evaluator import (
     LatencyTracker,
     compare_states,
@@ -34,9 +35,22 @@ from src.evaluator import (
     score_faithfulness,
     score_retrieval_relevance,
 )
-from src.generator import get_generator, Generator
-from src.retriever import retrieve
-from src.vector_store import PineconeVectorStore
+from src.generator import get_llm, get_rag_chain
+from src.rag_chain import (
+    build_rag_chain,
+    invoke_chain,
+    clear_session_history,
+    list_active_sessions,
+    get_session_history
+)
+from src.retriever import get_retriever
+from src.vector_store import (
+    get_vector_store,
+    ingest_chunks,
+    delete_by_source,
+    list_sources,
+    get_index_stats,
+)
 
 # -- Logging ------------------------------------------------------------------
 from src.logger import setup_logger
@@ -46,7 +60,7 @@ logger = setup_logger(__name__)
 # -- Page Config --------------------------------------------------------------
 
 st.set_page_config(
-    page_title="RAG Knowledge Assistant",
+    page_title="Real-Time RAG Voice Assistant",
     page_icon=":material/psychology:",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -70,25 +84,27 @@ _load_css()
 @st.cache_resource(show_spinner="Loading settings...")
 def init_settings() -> Settings:
     """Load and validate application settings once."""
-    return load_settings()
+    _settings = load_settings()
+    logger.info(f"Streamlit Settings loaded -> Provider: {_settings.embedding_provider}, Index: {_settings.active_pinecone_index}")
+    return _settings
 
 
 @st.cache_resource(show_spinner="Loading embedding model...")
-def init_embedder(_settings: Settings) -> EmbeddingProvider:
-    """Initialise the embedding model once (heavy for HuggingFace)."""
-    return get_embedder(_settings)
+def init_embeddings(_settings: Settings):
+    """Initialise the LangChain embedding model once (heavy for HuggingFace)."""
+    return get_embeddings(_settings)
 
 
 @st.cache_resource(show_spinner="Connecting to Pinecone...")
-def init_vector_store(_settings: Settings) -> PineconeVectorStore:
+def init_vector_store(_settings: Settings, _embeddings):
     """Connect to (or create) the Pinecone index once."""
-    return PineconeVectorStore(_settings)
+    return get_vector_store(_settings, _embeddings)
 
 
-@st.cache_resource(show_spinner="Initialising LLM...")
-def init_generator(_settings: Settings) -> Generator:
-    """Initialise the LLM client once."""
-    return get_generator(_settings)
+@st.cache_resource(show_spinner="Building RAG chain...")
+def init_rag_chain(_settings: Settings, user_id: str):
+    """Build the full LCEL RAG chain with conversation memory once per user."""
+    return build_rag_chain(_settings, user_id=user_id)
 
 
 # -- Session State Defaults ---------------------------------------------------
@@ -98,21 +114,65 @@ def _init_session_state() -> None:
     defaults = {
         "chat_history": [],           # list of {"role": str, "content": str}
         "last_eval_metrics": None,    # dict — most recent query's metrics
+        "session_id": str(uuid.uuid4()),  # Unique session ID for memory
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
+import base64
+import os
+
+def get_base64_image(image_path: str) -> str:
+    with open(image_path, "rb") as img_file:
+        return base64.b64encode(img_file.read()).decode("utf-8")
+
+def _render_login_screen():
+    try:
+        img_b64 = get_base64_image(os.path.join(os.path.dirname(__file__), "src", "assets", "resonai_logo.png"))
+        img_html = f'<img src="data:image/png;base64,{img_b64}" style="max-width: 140px; margin: 0 auto; display: block; border-radius: 24px; margin-bottom: 1.5rem;">'
+    except Exception:
+        img_html = ""
+
+    st.markdown(
+        f"""
+        <div style="text-align: center; padding-top: 2vh; margin-bottom: 1.5rem;">
+            {img_html}
+            <h1 style="font-size: clamp(2rem, 5vw, 3.5rem); margin-bottom: 0.2rem; line-height: 1.2; background: linear-gradient(90deg, #FFFFFF, #B0BEC5); -webkit-background-clip: text; -webkit-text-fill-color: transparent; padding: 0;">Welcome to Resonai</h1>
+            <p style="font-size: clamp(1rem, 2.5vw, 1.2rem); color: #90A4AE; margin-top: 0;">Talk to your knowledge. Get answers you can trust.</p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+    
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.container(border=True):
+            with st.form("login_form"):
+                user_id = st.text_input("User ID", placeholder="e.g. john_doe", label_visibility="collapsed")
+                submit = st.form_submit_button("Start Session", use_container_width=True)
+                if submit:
+                    if not user_id.strip():
+                        st.error("Please enter a valid User ID.")
+                    else:
+                        st.session_state.logged_in_user = user_id.strip()
+                        # Register a default session if they don't have one
+                        new_session = str(uuid.uuid4())
+                        st.session_state.session_id = new_session
+                        from src.rag_chain import register_session
+                        register_session(user_id.strip(), new_session)
+                        st.rerun()
+
 
 # -- Sidebar ------------------------------------------------------------------
 
-def _render_sidebar(settings: Settings, vector_store: PineconeVectorStore) -> dict:
+def _render_sidebar(settings: Settings, vector_store, dimension: int, user_id: str) -> dict:
     """Render the sidebar with config display and runtime controls.
 
     Returns a dict of user-adjustable parameters (chunk_size, top_k, etc.)
     that override the defaults for this session.
     """
-    st.sidebar.title("RAG Knowledge Assistant")
+    st.sidebar.title("Resonai")
 
     # -- Current Configuration ------------------------------------------------
     st.sidebar.subheader("Configuration")
@@ -132,6 +192,11 @@ def _render_sidebar(settings: Settings, vector_store: PineconeVectorStore) -> di
         f'Dimension &nbsp; <span class="config-value">{settings.active_embedding_dimension}</span>',
         unsafe_allow_html=True,
     )
+    if settings.langchain_tracing:
+        st.sidebar.markdown(
+            '<span class="config-value">🔍 LangSmith Tracing ON</span>',
+            unsafe_allow_html=True,
+        )
 
     st.sidebar.markdown("---")
 
@@ -155,18 +220,66 @@ def _render_sidebar(settings: Settings, vector_store: PineconeVectorStore) -> di
     # -- Index Stats ----------------------------------------------------------
     st.sidebar.subheader("Index Stats")
     try:
-        stats = vector_store.get_index_stats()
+        stats = get_index_stats(vector_store)
         st.sidebar.metric("Total Vectors", stats["total_vector_count"])
     except Exception:
         st.sidebar.warning("Could not fetch index stats.")
 
     st.sidebar.markdown("---")
 
-    # -- Clear Chat -----------------------------------------------------------
-    if st.sidebar.button("Clear Chat History", use_container_width=True):
-        st.session_state.chat_history = []
-        st.session_state.last_eval_metrics = None
-        st.rerun()
+    # -- Chat Sessions -----------------------------------------------------------
+    st.sidebar.subheader("Chat Sessions")
+    
+    active_sessions = list_active_sessions(user_id)
+    
+    if active_sessions:
+        try:
+            current_idx = active_sessions.index(st.session_state.session_id)
+        except ValueError:
+            current_idx = 0
+            
+        selected_session = st.sidebar.selectbox(
+            "Select Session",
+            options=active_sessions,
+            index=current_idx,
+            label_visibility="collapsed",
+            format_func=lambda x: f"Session: {x[:8]}..." if len(x) > 12 else f"Session: {x}"
+        )
+        
+        if selected_session != st.session_state.session_id:
+            # User selected a different session! Let's load it.
+            st.session_state.session_id = selected_session
+            
+            # Reconstruct chat_history from the rag_chain's memory
+            history_obj = get_session_history(selected_session)
+            reconstructed_history = []
+            for msg in history_obj.messages:
+                role = "user" if msg.type == "human" else "assistant"
+                reconstructed_history.append({"role": role, "content": msg.content})
+            
+            st.session_state.chat_history = reconstructed_history
+            st.session_state.last_eval_metrics = None
+            st.rerun()
+
+    st.sidebar.markdown("---")
+    
+    col1, col2 = st.sidebar.columns(2)
+    with col1:
+        if st.button("➕ New Chat", use_container_width=True):
+            new_session = str(uuid.uuid4())
+            st.session_state.session_id = new_session
+            from src.rag_chain import register_session
+            register_session(user_id, new_session)
+            st.session_state.chat_history = []
+            st.session_state.last_eval_metrics = None
+            st.rerun()
+    with col2:
+        if st.button("🗑️ Clear", use_container_width=True):
+            session_id = st.session_state.get("session_id", "")
+            clear_session_history(session_id)
+            st.session_state.chat_history = []
+            st.session_state.last_eval_metrics = None
+            st.rerun()
 
     return {
         "chunk_size": chunk_size,
@@ -199,15 +312,23 @@ def _latency_badge(ms: float) -> str:
 
 def _render_chat_tab(
     settings: Settings,
-    embedder: EmbeddingProvider,
-    vector_store: PineconeVectorStore,
-    generator: Generator,
+    rag_chain,
+    vector_store,
     top_k: int,
 ) -> None:
     """Render the Q&A chat interface."""
     st.header("Chat with Your Documents")
 
     # Display chat history.
+    if not st.session_state.chat_history:
+        st.markdown("""
+        <div style="text-align: center; padding: 4rem 1rem; background: rgba(255,255,255,0.02); border: 1px dashed rgba(255,255,255,0.1); border-radius: 16px; margin-bottom: 2rem;">
+            <div style="font-size: 3.5rem; margin-bottom: 1rem;">💬</div>
+            <h3 style="margin-bottom: 0.5rem; font-weight: 600; color: #f0f0f0;">Ready to Chat</h3>
+            <p style="color: #a0a0a0; max-width: 400px; margin: 0 auto;">Ask a question below. The assistant will instantly search your indexed documents and provide a synthesized answer.</p>
+        </div>
+        """, unsafe_allow_html=True)
+        
     for message in st.session_state.chat_history:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
@@ -243,9 +364,8 @@ def _render_chat_tab(
                     metrics = _run_rag_pipeline(
                         query=query,
                         settings=settings,
-                        embedder=embedder,
+                        rag_chain=rag_chain,
                         vector_store=vector_store,
-                        generator=generator,
                         top_k=top_k,
                     )
 
@@ -287,9 +407,8 @@ def _render_chat_tab(
 def _run_rag_pipeline(
     query: str,
     settings: Settings,
-    embedder: EmbeddingProvider,
-    vector_store: PineconeVectorStore,
-    generator: Generator,
+    rag_chain,
+    vector_store,
     top_k: int,
 ) -> dict:
     """Execute the full RAG pipeline with timing and evaluation.
@@ -297,35 +416,37 @@ def _run_rag_pipeline(
     Returns a metrics dict containing the answer, scores, and timings.
     """
     tracker = LatencyTracker()
+    session_id = st.session_state.get("session_id", "streamlit-default")
     logger.info(f"Starting RAG pipeline for query: '{query}'")
 
-    # Step 1: Retrieve (embed + search + rerank).
-    with tracker.track("embed"):
-        query_vector = embedder.embed_query(query)
-
-    with tracker.track("retrieve"):
-        results = vector_store.query(vector=query_vector, top_k=top_k)
-
-    # Re-rank (included in retrieve timing for simplicity).
-    from src.retriever import rerank
-    results = rerank(query, results)
-
-    # Step 2: Generate.
+    # Step 1: Invoke the LCEL chain (embed + retrieve + generate in one call).
     with tracker.track("generate"):
-        gen_result = generator.generate(query, results)
+        result = invoke_chain(rag_chain, query, session_id)
 
-    answer = gen_result["answer"]
+    answer = result.get("answer", "")
+    context_docs = result.get("context", [])
+
     timings = tracker.get_breakdown()
 
-    # Step 3: Evaluate.
-    relevance = score_retrieval_relevance(results)
+    # Step 2: Evaluate — extract scores from context documents.
+    # Convert LangChain Document objects to dicts for the evaluator.
+    context_as_dicts = []
+    for doc in context_docs:
+        context_as_dicts.append({
+            "text": doc.page_content,
+            "source": doc.metadata.get("source", ""),
+            "page_number": doc.metadata.get("page_number"),
+            "score": doc.metadata.get("relevance_score", 0.0),
+        })
 
-    # Faithfulness scoring (separate LLM call — not timed as part of generation).
-    faithfulness = score_faithfulness(query, results, answer, settings)
+    relevance = score_retrieval_relevance(context_as_dicts)
+
+    # Faithfulness scoring (separate LLM call — traced in LangSmith).
+    faithfulness = score_faithfulness(query, context_as_dicts, answer, settings)
 
     # Gather active document sources.
     try:
-        active_sources = vector_store.list_sources()
+        active_sources = list_sources(vector_store, settings.active_embedding_dimension)
     except Exception:
         active_sources = []
 
@@ -343,7 +464,7 @@ def _run_rag_pipeline(
         "num_documents": len(active_sources),
         "document_sources": active_sources,
         "top_k": top_k,
-        "model_used": gen_result.get("model", ""),
+        "model_used": settings.groq_model if settings.llm_provider == "groq" else settings.openai_model,
     }
 
     # Persist to SQLite.
@@ -357,10 +478,11 @@ def _run_rag_pipeline(
 
 def _render_documents_tab(
     settings: Settings,
-    embedder: EmbeddingProvider,
-    vector_store: PineconeVectorStore,
+    embeddings,
+    vector_store,
     chunk_size: int,
     chunk_overlap: int,
+    user_id: str,
 ) -> None:
     """Render the document upload and management panel."""
     
@@ -386,32 +508,26 @@ def _render_documents_tab(
                 with st.status(f"Processing {uploaded_file.name}...", expanded=True) as status:
                     try:
                         # Step 1: Load.
-                        st.write("Extracting text...")
+                        st.write("📖 Reading your documents into neural memory...")
                         pages = load_document(uploaded_file)
-                        st.write(f"Extracted {len(pages)} page(s)")
+                        st.write(f"✓ Digested {len(pages)} page(s)")
 
-                        # Step 2: Chunk.
-                        st.write("Splitting into chunks...")
+                        # Step 2: Chunk (LangChain RecursiveCharacterTextSplitter).
+                        st.write("✂️ Slicing content for optimal retrieval...")
                         chunks = chunk_document(
                             pages,
                             chunk_size=chunk_size,
                             overlap=chunk_overlap,
                         )
-                        st.write(f"Created {len(chunks)} chunk(s)")
+                        st.write(f"✓ Prepared {len(chunks)} knowledge chunk(s)")
 
-                        # Step 3: Embed.
-                        st.write("Generating embeddings...")
-                        texts = [c["text"] for c in chunks]
-                        embeddings = embedder.embed_batch(texts)
-                        st.write(f"Generated {len(embeddings)} embedding(s)")
-
-                        # Step 4: Upsert.
-                        st.write("Uploading to vector store...")
-                        count = vector_store.upsert_chunks(chunks, embeddings)
-                        st.write(f"Indexed {count} vector(s)")
+                        # Step 3: Ingest (embed + upsert via LangChain PineconeVectorStore).
+                        st.write("🧠 Connecting to the Resonai neural matrix (Pinecone)...")
+                        chunks_ingested = ingest_chunks(vector_store, chunks, user_id=user_id)
+                        st.write(f"✓ Embedded and indexed {chunks_ingested} vector(s) successfully!")
 
                         status.update(
-                            label=f"{uploaded_file.name} — {count} chunks indexed",
+                            label=f"{uploaded_file.name} — {chunks_ingested} chunks indexed",
                             state="complete",
                         )
 
@@ -430,7 +546,7 @@ def _render_documents_tab(
         st.markdown('<div class="saas-card">', unsafe_allow_html=True)
         st.markdown('<div class="saas-card-header"><span class="material-symbols-rounded">folder_open</span> Active Documents</div>', unsafe_allow_html=True)
         try:
-            sources = vector_store.list_sources()
+            sources = list_sources(vector_store, settings.active_embedding_dimension, user_id=user_id)
         except Exception:
             sources = []
             st.warning("Could not fetch document list.")
@@ -467,7 +583,12 @@ def _render_documents_tab(
                         st.markdown('<div class="btn-delete">', unsafe_allow_html=True)
                         if st.button("Delete", key=f"del_{source}"):
                             with st.spinner(f"Removing..."):
-                                verified = vector_store.delete_by_source(source)
+                                verified = delete_by_source(
+                                    vector_store,
+                                    source,
+                                    settings.active_embedding_dimension,
+                                    user_id=user_id,
+                                )
                                 if verified:
                                     st.success(f"Deleted")
                                 else:
@@ -485,6 +606,8 @@ def _render_documents_tab(
                 <div style="display:flex; justify-content:space-between;"><span>Index Name:</span> <span style="color:var(--text-primary);">{settings.active_pinecone_index}</span></div>
                 <div style="display:flex; justify-content:space-between;"><span>Embedding Model:</span> <span style="color:var(--text-primary);">{settings.embedding_provider}</span></div>
                 <div style="display:flex; justify-content:space-between;"><span>LLM Generator:</span> <span style="color:var(--text-primary);">{settings.llm_provider}</span></div>
+                <div style="display:flex; justify-content:space-between;"><span>Orchestration:</span> <span style="color:var(--text-primary);">LangChain LCEL</span></div>
+                <div style="display:flex; justify-content:space-between;"><span>Tracing:</span> <span style="color:var(--text-primary);">{"LangSmith ✅" if settings.langchain_tracing else "Disabled"}</span></div>
             </div>''',
             unsafe_allow_html=True
         )
@@ -603,7 +726,6 @@ def _render_evaluation_tab(settings: Settings) -> None:
                 delta = vals["delta"]
                 delta_str = f"{delta:+.4f}"
                 css_class = "delta-positive" if vals["improved"] else "delta-negative"
-                arrow = "^" if vals["improved"] else "v"
                 st.markdown(
                     f'**{label}**: {vals["before"]:.4f} &rarr; {vals["after"]:.4f} '
                     f'<span class="{css_class}">({delta_str})</span>',
@@ -643,12 +765,77 @@ def _render_evaluation_tab(settings: Settings) -> None:
             st.markdown(f"**Active Docs:** {', '.join(sources_list) if sources_list else 'N/A'}")
 
 
+def _render_voice_tab(settings: Settings, user_id: str) -> None:
+    """Render the Voice assistant tab."""
+    st.header("🗣️ Voice Assistant")
+    
+    if not settings.vapi_public_key or not settings.vapi_assistant_id:
+        st.warning("Voice not configured — add VAPI_PUBLIC_KEY and VAPI_ASSISTANT_ID to your .env")
+        return
+
+    st.markdown("Click **Start Call** to begin speaking with the RAG assistant. Ensure your microphone is enabled.")
+
+    # We must use declare_component instead of components.html because components.html 
+    import os
+    import json
+    import streamlit.components.v1 as components
+    vapi_component_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "src", "vapi_component"))
+    vapi_voice_widget = components.declare_component("vapi_voice_widget", path=vapi_component_path)
+    
+    vapi_options = {
+        "variableValues": {
+            "user_id": user_id
+        }
+    }
+    
+    vapi_voice_widget(
+        public_key=settings.vapi_public_key,
+        assistant_id=settings.vapi_assistant_id,
+        options=vapi_options
+    )
+
+
 # -- Main ---------------------------------------------------------------------
 
 def main() -> None:
     """Application entry point — initialise resources and render tabs."""
     logger.info("Starting Streamlit application...")
     _init_session_state()
+
+    if not st.session_state.get("logged_in_user"):
+        _render_login_screen()
+        return
+        
+    user_id = st.session_state.logged_in_user
+
+    # -- Global UI Enhancements -----------------------------------------------
+    st.markdown("""
+        <style>
+            /* Modern, large Tabs */
+            button[data-baseweb="tab"] {
+                font-size: 1.25rem !important;
+                padding: 1.2rem 2.5rem !important;
+                margin-right: 0.5rem;
+                background-color: transparent !important;
+                transition: all 0.2s ease-in-out;
+            }
+            button[data-baseweb="tab"] > div[data-testid="stMarkdownContainer"] > p {
+                font-weight: 600 !important;
+            }
+            /* Center the main container layout */
+            .main .block-container {
+                max-width: 1050px;
+                padding-top: 3rem;
+            }
+        </style>
+        
+        <div style="text-align: center; margin-bottom: 2rem; padding: 2rem; background: rgba(255, 255, 255, 0.03); border-radius: 16px; border: 1px solid rgba(255,255,255,0.1);">
+            <h1 style="font-size: 3.5rem; font-weight: 800; margin-bottom: 0.5rem; background: -webkit-linear-gradient(45deg, #845EC2, #D65DB1, #FF9671); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
+                🎙️ Omni-RAG Assistant
+            </h1>
+            <p style="font-size: 1.2rem; color: #a0a0a0; margin: 0;">Supercharged Document Analysis with Real-Time Voice & Chat</p>
+        </div>
+    """, unsafe_allow_html=True)
 
     # Load shared resources (cached — only runs once).
     try:
@@ -659,32 +846,35 @@ def main() -> None:
         st.info("Please check your `.env` file and ensure all required API keys are set.")
         st.stop()
 
-    embedder = init_embedder(settings)
-    vector_store = init_vector_store(settings)
-    generator = init_generator(settings)
+    embeddings = init_embeddings(settings)
+    vector_store = init_vector_store(settings, embeddings)
+    rag_chain = init_rag_chain(settings, user_id)
 
     # Sidebar.
-    tunables = _render_sidebar(settings, vector_store)
+    tunables = _render_sidebar(settings, vector_store, settings.active_embedding_dimension, user_id)
 
     # Tabs.
-    tab_chat, tab_docs, tab_eval = st.tabs(["Chat", "Documents", "Evaluation"])
+    tab_chat, tab_voice, tab_docs, tab_eval = st.tabs(["Chat", "Voice", "Documents", "Evaluation"])
 
     with tab_chat:
         _render_chat_tab(
             settings=settings,
-            embedder=embedder,
+            rag_chain=rag_chain,
             vector_store=vector_store,
-            generator=generator,
             top_k=tunables["top_k"],
         )
+        
+    with tab_voice:
+        _render_voice_tab(settings=settings, user_id=user_id)
 
     with tab_docs:
         _render_documents_tab(
             settings=settings,
-            embedder=embedder,
+            embeddings=embeddings,
             vector_store=vector_store,
             chunk_size=tunables["chunk_size"],
             chunk_overlap=tunables["chunk_overlap"],
+            user_id=user_id,
         )
 
     with tab_eval:

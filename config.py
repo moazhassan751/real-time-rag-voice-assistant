@@ -1,5 +1,5 @@
 """
-Centralised configuration for the Dynamic RAG Knowledge Assistant.
+Centralised configuration for the Real-Time RAG Voice Assistant.
 
 Reads environment variables from a .env file (via python-dotenv) and exposes
 them as a typed, validated Settings dataclass. Every module imports from here
@@ -15,9 +15,19 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from src.logger import setup_logger
+
+logger = setup_logger(__name__)
+
 # ── Load .env from project root ──────────────────────────────────────────────
 _PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(_PROJECT_ROOT / ".env")
+
+# ── Activate LangSmith tracing at import time ────────────────────────────────
+# These environment variables must be set before any LangChain import so that
+# tracing hooks are wired in from the very first chain invocation.
+if os.getenv("LANGCHAIN_TRACING_V2", "").lower() == "true":
+    os.environ.setdefault("LANGCHAIN_PROJECT", "rag-voice-assistant")
 
 
 # ── Settings dataclass ───────────────────────────────────────────────────────
@@ -34,6 +44,11 @@ class Settings:
     pinecone_api_key: str = field(repr=False)  # repr=False keeps keys out of logs
     groq_api_key: str = field(repr=False)
     openai_api_key: str = field(default="", repr=False)  # Optional
+    vapi_api_key: str = field(default="", repr=False)     # Optional — for voice layer
+    vapi_public_key: str = field(default="", repr=False)  # Optional — for Web UI widget
+    vapi_assistant_id: str = field(default="", repr=False) # Optional — for Web UI widget
+    cohere_api_key: str = field(default="", repr=False)   # Optional — for CohereRerank
+    langchain_api_key: str = field(default="", repr=False) # Optional — for LangSmith
 
     # ── Provider Selection ───────────────────────────────────────────────
     embedding_provider: str = "huggingface"  # "huggingface" | "openai"
@@ -44,7 +59,7 @@ class Settings:
     openai_embedding_model: str = "text-embedding-3-small"
 
     # ── LLM Models ───────────────────────────────────────────────────────
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "llama-3.1-8b-instant"
     openai_model: str = "gpt-4o-mini"
 
     # ── Pinecone ─────────────────────────────────────────────────────────
@@ -63,6 +78,16 @@ class Settings:
 
     # ── Evaluation ───────────────────────────────────────────────────────
     eval_db_path: str = "eval_logs.db"
+    
+    # ── Storage ──────────────────────────────────────────────────────────
+    data_dir: str = "data"
+
+    # ── FastAPI ──────────────────────────────────────────────────────────
+    fastapi_port: int = 8000
+
+    # ── LangSmith ────────────────────────────────────────────────────────
+    langchain_tracing: bool = False
+    langchain_project: str = "rag-voice-assistant"
 
     # ── Logging ──────────────────────────────────────────────────────────
     log_level: str = "INFO"
@@ -95,6 +120,8 @@ def load_settings() -> Settings:
     openai_key = os.getenv("OPENAI_API_KEY", "")
     embedding_provider = os.getenv("EMBEDDING_PROVIDER", "huggingface").lower()
     llm_provider = os.getenv("LLM_PROVIDER", "groq").lower()
+    
+    logger.info("Loading configuration settings...")
 
     # ── Validate required keys ───────────────────────────────────────────
     if not pinecone_key:
@@ -126,10 +153,16 @@ def load_settings() -> Settings:
             f"LLM_PROVIDER must be 'groq' or 'openai', got '{llm_provider}'."
         )
 
+    logger.info(f"Configuration loaded successfully. Embedding: {embedding_provider}, LLM: {llm_provider}")
     return Settings(
         pinecone_api_key=pinecone_key,
         groq_api_key=groq_key,
         openai_api_key=openai_key,
+        vapi_api_key=os.getenv("VAPI_API_KEY", ""),
+        vapi_public_key=os.getenv("VAPI_PUBLIC_KEY", ""),
+        vapi_assistant_id=os.getenv("VAPI_ASSISTANT_ID", ""),
+        cohere_api_key=os.getenv("COHERE_API_KEY", ""),
+        langchain_api_key=os.getenv("LANGCHAIN_API_KEY", ""),
         embedding_provider=embedding_provider,
         llm_provider=llm_provider,
         pinecone_index_384=os.getenv("PINECONE_INDEX_384", "rag-384"),
@@ -137,5 +170,8 @@ def load_settings() -> Settings:
         pinecone_cloud=os.getenv("PINECONE_CLOUD", "aws"),
         pinecone_region=os.getenv("PINECONE_REGION", "us-east-1"),
         eval_db_path=os.getenv("EVAL_DB_PATH", "eval_logs.db"),
+        fastapi_port=int(os.getenv("FASTAPI_PORT", "8000")),
+        langchain_tracing=os.getenv("LANGCHAIN_TRACING_V2", "").lower() == "true",
+        langchain_project=os.getenv("LANGCHAIN_PROJECT", "rag-voice-assistant"),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
     )

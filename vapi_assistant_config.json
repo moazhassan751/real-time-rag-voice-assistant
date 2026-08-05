@@ -1,0 +1,46 @@
+{
+    "$schema": "https://docs.vapi.ai/assistant-schema.json",
+    "_comment": [
+        "Vapi Assistant Configuration for Real-Time RAG Voice Assistant.",
+        "",
+        "SETUP INSTRUCTIONS:",
+        "1. Create a Vapi account at https://vapi.ai",
+        "2. Create a new assistant in the Vapi dashboard",
+        "3. Use this config as a reference for the assistant settings",
+        "4. Set the Server URL to your FastAPI endpoint (e.g. https://your-ngrok-url/api/vapi/chat)",
+        "5. For local testing, use ngrok: ngrok http 8000",
+        "",
+        "NOTE: This is a reference config — import it via the Vapi dashboard",
+        "or API. The 'serverUrl' must be updated to your actual endpoint URL."
+    ],
+
+    "name": "RAG Knowledge Assistant",
+    "voice": {
+        "provider": "11labs",
+        "voiceId": "21m00Tcm4TlvDq8ikWAM",
+        "model": "eleven_turbo_v2_5",
+        "stability": 0.5,
+        "similarityBoost": 0.75
+    },
+    "transcriber": {
+        "provider": "deepgram",
+        "model": "nova-2",
+        "language": "en"
+    },
+    "model": {
+        "provider": "custom-llm",
+        "url": "https://YOUR_NGROK_OR_SERVER_URL/api/vapi/chat",
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a knowledgeable voice assistant that answers questions based on uploaded documents. Keep your answers concise and conversational since they will be spoken aloud. If you don't know the answer, say so honestly."
+            }
+        ]
+    },
+    "firstMessage": "Hello! I'm your knowledge assistant. I can answer questions about the documents in my knowledge base. What would you like to know?",
+    "endCallMessage": "Thanks for chatting! Goodbye.",
+    "silenceTimeoutSeconds": 30,
+    "maxDurationSeconds": 600,
+    "endCallFunctionEnabled": true,
+    "recordingEnabled": true
+}

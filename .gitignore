@@ -47,3 +47,5 @@ logs/
 # ─────────────────────────────────
 .DS_Store
 Thumbs.db
+data/
+rag_venv/

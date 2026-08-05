@@ -1,5 +1,5 @@
 """
-Evaluation Layer — fully custom, no RAGAS or pre-built eval framework.
+Evaluation Layer — custom SQLite metrics + LangSmith tracing.
 
 This module measures three dimensions of RAG performance per query and
 persists the results to a SQLite database for dashboard visualisation:
@@ -14,21 +14,20 @@ persists the results to a SQLite database for dashboard visualisation:
    A second LLM call acts as a "judge", scoring whether the generated
    answer is grounded in the retrieved context or hallucinates beyond it.
 
-Why build this from scratch?
------------------------------
-Pre-built frameworks like RAGAS abstract away the evaluation logic,
-making it hard to understand what's actually being measured. By
-implementing each metric ourselves, we:
-- Control exactly what each score means
-- Can explain the methodology in detail during review
-- Avoid pulling in heavy dependencies for a few simple calculations
+LangSmith tracing
+-----------------
+When ``LANGCHAIN_TRACING_V2=true`` is set, every chain invocation
+(including the faithfulness judge call) is automatically traced in
+LangSmith. This gives per-step latency, intermediate retrieved docs,
+and prompt/response pairs on top of the custom metrics here.
+
+The faithfulness judge now uses LangChain ``ChatGroq``/``ChatOpenAI``
+models instead of raw SDK calls, so these calls are also traced.
 
 SQLite persistence
 ------------------
 Metrics are stored in ``eval_logs.db`` so the Streamlit dashboard can
-show historical trends, not just the current query. SQLite is chosen
-because it's zero-config, file-based (easy to deploy), and handles
-concurrent reads from Streamlit's multi-threaded model.
+show historical trends, not just the current query.
 
 Public API
 ----------
@@ -148,11 +147,6 @@ def score_retrieval_relevance(results: list[dict]) -> float:
     - Low average score → the knowledge base may not cover the topic,
       or the embedding model is struggling with the domain vocabulary.
 
-    A more sophisticated approach would use an LLM-as-judge to rate
-    each chunk's relevance, but the average cosine score is cheap,
-    deterministic, and correlates well with human relevance judgments
-    for well-trained embedding models.
-
     Parameters
     ----------
     results : list[dict]
@@ -201,19 +195,8 @@ def score_faithfulness(
 ) -> dict[str, Any]:
     """Score whether the generated answer is supported by the retrieved context.
 
-    Makes a second LLM call using the same configured provider, but with
-    a "judge" system prompt that evaluates faithfulness rather than
-    answering the question. This is a lightweight version of the
-    "LLM-as-judge" pattern.
-
-    Why a second LLM call?
-    ----------------------
-    Self-evaluation (asking the same model that generated the answer to
-    judge it) has known biases, but it's a practical and widely-used
-    approach when human evaluation isn't available. The key is that the
-    judge prompt is fundamentally different from the generation prompt —
-    it doesn't ask for an answer, it asks for a rating. This forces the
-    model into an evaluative mode rather than a generative one.
+    Uses LangChain chat models (``ChatGroq`` / ``ChatOpenAI``) for the judge
+    call, so it is automatically traced in LangSmith when tracing is enabled.
 
     Parameters
     ----------
@@ -244,34 +227,19 @@ def score_faithfulness(
         f"Answer to evaluate:\n{answer}\n"
     )
 
-    # Use the same LLM provider for judging.
     try:
-        if settings.llm_provider == "groq":
-            from groq import Groq
-            client = Groq(api_key=settings.groq_api_key)
-            response = client.chat.completions.create(
-                model=settings.groq_model,
-                messages=[
-                    {"role": "system", "content": _FAITHFULNESS_PROMPT},
-                    {"role": "user", "content": judge_message},
-                ],
-                temperature=0.0,  # Deterministic for evaluation
-                max_tokens=150,
-            )
-        else:
-            from openai import OpenAI
-            client = OpenAI(api_key=settings.openai_api_key)
-            response = client.chat.completions.create(
-                model=settings.openai_model,
-                messages=[
-                    {"role": "system", "content": _FAITHFULNESS_PROMPT},
-                    {"role": "user", "content": judge_message},
-                ],
-                temperature=0.0,
-                max_tokens=150,
-            )
+        # Use LangChain chat models so the judge call is also traced in LangSmith.
+        from src.generator import get_llm
 
-        judge_output = response.choices[0].message.content.strip()
+        llm = get_llm(settings)
+        messages = [
+            ("system", _FAITHFULNESS_PROMPT),
+            ("human", judge_message),
+        ]
+
+        # Override temperature for deterministic evaluation.
+        response = llm.invoke(messages, temperature=0.0, max_tokens=150)
+        judge_output = response.content.strip()
         parsed = _parse_faithfulness_response(judge_output)
         logger.info(f"Faithfulness score: {parsed['score']}/5.0")
         return parsed
