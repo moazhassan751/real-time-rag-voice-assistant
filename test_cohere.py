@@ -1,7 +1,10 @@
 import cohere
 import sys
+import os
+from dotenv import load_dotenv
 
-api_key = "V3NSAErF91jxMGxEp4yqtEQuCNrKr2YLYRgLVwiB"
+load_dotenv()
+api_key = os.getenv("COHERE_API_KEY")
 try:
     print("Testing Cohere API Key...")
     co = cohere.Client(api_key=api_key)
