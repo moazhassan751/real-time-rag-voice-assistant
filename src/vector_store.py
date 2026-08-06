@@ -43,6 +43,19 @@ _DELETE_VERIFY_DELAY = 1.0  # Seconds to wait before verifying deletion
 _VECTORSTORE_CACHE = {}
 
 
+def _clean_metadata(metadata: dict) -> dict:
+    """Remove or replace None values — Pinecone rejects null metadata fields."""
+    cleaned = {}
+    for k, v in metadata.items():
+        if v is None:
+            if k == "page_number":
+                cleaned[k] = 0
+            # else: drop other None fields silently
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
 # ── Index Lifecycle ──────────────────────────────────────────────────────────
 
 def _ensure_index_exists(settings: Settings) -> None:
@@ -156,12 +169,12 @@ def ingest_chunks(
         documents.append(
             Document(
                 page_content=chunk["text"],
-                metadata={
+                metadata=_clean_metadata({
                     "source": meta["source"],
                     "chunk_index": meta["chunk_index"],
                     "page_number": meta.get("page_number"),
                     "user_id": user_id,
-                },
+                }),
             )
         )
 
