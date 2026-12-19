@@ -1,18 +1,12 @@
-# Real-Time RAG Voice Assistant
+# Voice and chat assistant for document search
 
-![Python](https://img.shields.io/badge/Python-3.11%2B-blue?logo=python&logoColor=white)
-![LangChain](https://img.shields.io/badge/LangChain-LCEL-1C3C3C?logo=langchain&logoColor=white)
-![Pinecone](https://img.shields.io/badge/Pinecone-5.0%2B-000000?logo=pinecone&logoColor=white)
-![Cohere](https://img.shields.io/badge/Cohere-V4%20Pro-34444A?logo=cohere&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
-![Vapi](https://img.shields.io/badge/Vapi-Voice%20AI-7C3AED)
-![Streamlit](https://img.shields.io/badge/Streamlit-1.45%2B-FF4B4B?logo=streamlit&logoColor=white)
+Upload a PDF, TXT or DOCX file and ask a question by voice or text. The same retrieval pipeline serves the Vapi voice interface and Streamlit chat.
 
-A production-grade **Retrieval-Augmented Generation (RAG)** voice assistant built on **LangChain**, **Pinecone**, and **Vapi.ai**. This system allows users to upload documents (PDF, TXT, DOCX) into secure, multi-tenant sandboxes and interact with their private knowledge bases via real-time voice calls or a web chat interface. The assistant retrieves relevant context, applies advanced cross-encoder re-ranking via Cohere V4 Pro, and generates grounded, ultra-low latency responses using Groq's LPU infrastructure.
+**How it selects evidence.** LangChain retrieves 15 candidate passages from Pinecone. Cohere reranks them and passes the top five to the language model. This keeps the context small while giving the search step more options.
 
-The architecture strictly adheres to LangChain idiomatic patterns, leveraging LCEL chains, `PineconeVectorStore`, `ContextualCompressionRetriever`, and `RunnableWithMessageHistory` for robust multi-turn conversation memory.
+**Try a retrieval check.** Upload a sample policy with a specific refund window. Ask about that window in chat and by voice, then ask about an exception the document never mentions. Compare both answers with the source and check whether the assistant acknowledges missing information.
 
----
+[Setup](#setup--installation) · [Architecture](#system-architecture) · [Documentation](#documentation)
 
 ## Key Features
 
@@ -112,7 +106,7 @@ graph TD
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/YOUR_USERNAME/real-time-rag-voice-assistant.git
+git clone https://github.com/moazhassan751/real-time-rag-voice-assistant.git
 cd real-time-rag-voice-assistant
 
 # 2. Create and activate a virtual environment
